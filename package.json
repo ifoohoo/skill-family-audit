@@ -13,8 +13,8 @@
   "name": "skill-family-audit",
   "private": false,
   "scripts": {
-    "test": "python3 -m pytest -q -p no:cacheprovider tests"
+    "test": "python3 -m pytest -q -p no:cacheprovider -n 8 --dist loadscope tests"
   },
   "type": "module",
-  "version": "1.1.68"
+  "version": "1.1.70"
 }

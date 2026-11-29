@@ -34,13 +34,27 @@ method-id: "skill-family-audit:release-audit"
 
 ## 运行接口
 
-运行接口为 `--release-audit-input`（可选附加 `--conclusion-output` 在受审目录外独占写出共同证明）：
+运行接口为 `--release-audit-input`（可选附加 `--conclusion-output` 在受审目录外独占写出共同证明），输入为冻结的发布审计输入 JSON（含候选身份、发布评估引用 `assessments_ref` 与可选静态记录绑定），输出为 `release_result`、`gate_findings`、`evidence_list`、`blocking_reasons` 及可选的只读共同证明对象：
 
 ```text
 python3 scripts/release_audit.py --release-audit-input <冻结的 release-audit-input JSON> [--conclusion-output <外部共同证明绝对路径>]
 ```
 
 输入文档携带候选身份（unit id 与 target version）、发布评估引用（`assessments_ref`）及可选的显式静态记录绑定（`records`）。当四类发布评估与显式静态记录摘要一致时，检查通过（退出码 0）；缺项或受阻时返回 `BLOCKED`（退出码 1）；记录损坏或矛盾时返回 `FAILED`（退出码 2）。
+
+## 执行工序
+
+1. 核对调用方显式提供的 `release-audit-input` 路径、候选身份、目标版本与四类输入绑定（`conformance`、`platforms`、`exceptions`、`release_policy`），不自行扫描受检目录或补造证据。
+2. 以只读方式（`processExecution: "none"`）调用 `release_audit.py` 执行静态规则校验、摘要比对与一致性检查，不启动任何外部发布工具子进程。
+3. 核对返回结构中的 `release_result`、`gate_findings`、`evidence_list`、`blocking_reasons` 以及可选 `professional-conclusion` 输出摘要；缺项或提供方差异按职责边界原样保留并给出适用的检查或接入入口。
+4. 按「人类呈现」要求向用户说明结论、依据、限制与下一步，不推算或补写未返回的批准状态。
+
+## 自审清单与完成判据
+
+- 仅读取调用方显式传入的输入材料，未扫描未声明路径，未启动外部发布子进程。
+- 四类评估输入状态与 `valid` 语义未被误解为“原领域结论全部通过”或“已获得正式发布批准”。
+- 缺项与差异严格保持原结论，未篡改提供方结论或新增冲突裁决机制。
+- 完成判据：已取得真实 `release_audit.py` 返回的 `release_result`、`gate_findings`、`evidence_list`、`blocking_reasons` 并如实交付，未在受审目录内写入结果目录或报告文件。
 
 ## 人类呈现
 

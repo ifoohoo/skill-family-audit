@@ -1,5 +1,5 @@
 {
-  "closureSha256": "2a98cc7611ff76019998a1d9e7471366338153899d4642a951484fdfabf8690f",
+  "closureSha256": "72df635ba10bb2039aeba220ccc0e727e9342666548ddfad62ee7ea0104f0677",
   "entry": "node_modules/skill-family-engineering-kit/profile-spi/index.mjs",
   "fileCount": 841,
   "files": [
@@ -641,23 +641,23 @@
     },
     {
       "path": "node_modules/cross-spawn/lib/parse.js",
-      "sha256": "0a67601365a3ae413653c8c9d3c6bff2202861e1eb8b5d28bf46d4812a4465ea"
+      "sha256": "4cc73d1db3c3141d7df45e8141743079878216bdc9e3efbf4bc1b793acc32b1d"
     },
     {
       "path": "node_modules/cross-spawn/lib/util/escape.js",
-      "sha256": "5d61b2829e0e7912874e1e664146554d0cd02fd5524abf4ea59a879f0fc30675"
+      "sha256": "7009f31c0a9a8a40efd61445b79558de47da9dc8c30b405c02d8b49902d649f7"
     },
     {
       "path": "node_modules/cross-spawn/lib/util/readShebang.js",
-      "sha256": "b05ba732e167fcf9a4fd67ebb4a5c28cca4712a36376c0b0f2e4e1d37e7f18d2"
+      "sha256": "db43f4cd694638b5bc9d2f5ce8d215d1a1a6780ceeffec6412327098b52bbee9"
     },
     {
       "path": "node_modules/cross-spawn/lib/util/resolveCommand.js",
-      "sha256": "e525fe739aba01cf5eee6473df449cdda93df6266effa8eae0fcfb9a4e6c5de6"
+      "sha256": "34480358d5be44e7349b78ce7fcad57f85b3264408b5333acd4455297e12fdfe"
     },
     {
       "path": "node_modules/cross-spawn/package.json",
-      "sha256": "2e106cd9b4ae4e34ead35218371a0d4e172da72515a4f8f97d69a2e1fe3dee82"
+      "sha256": "850ebd56954d0f17e10835c7c733e2a2d49bfa6db5ae53853994ede1cd70e7f5"
     },
     {
       "path": "node_modules/execa/lib/index.js",

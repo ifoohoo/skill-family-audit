@@ -1919,10 +1919,10 @@
       "version": 2
     },
     "profileSpi": {
-      "closureSha256": "2a98cc7611ff76019998a1d9e7471366338153899d4642a951484fdfabf8690f",
+      "closureSha256": "72df635ba10bb2039aeba220ccc0e727e9342666548ddfad62ee7ea0104f0677",
       "entry": "foundation/profile-spi/node_modules/skill-family-engineering-kit/profile-spi/index.mjs",
       "path": "foundation/profile-spi/foundation-profile-spi-projection.json",
-      "projectionSha256": "4d57be3cc1b16acb48f53cc9ab39ceb38012dc510ba55e2e116692e186b0857f",
+      "projectionSha256": "5d5b8f3f32b1e9472f00967eab0b6eec5a358af7b0e30fc147dfb50695bdfbb4",
       "receiptSha256": "659961b441b5b0a35de7c30bf024dcdda5bf20c1510f16df3c534edeb95f7e53"
     },
     "source": {
@@ -2043,8 +2043,8 @@
       "siteBuildingRequired": false
     }
   ],
-  "projectionDigest": "5c02df0a416fe396d7b5768c76364ddfd8ee0922b0f23da122e1af358e784f1d",
-  "projectionId": "skill-family-audit:kimi-code:1.1.68",
+  "projectionDigest": "031b6fe725e9b90f119adf4831ee77c52711e95eaa36901e05c1b9bce269f597",
+  "projectionId": "skill-family-audit:kimi-code:1.1.70",
   "schemaVersion": "1.0.0-candidate",
   "sharedRuntime": {
     "contractsRoot": "shared/contracts",
@@ -2058,7 +2058,7 @@
     "rootMarker": "platform-manifest.json"
   },
   "skillsRoot": "skills",
-  "sourceDigest": "3ff03dcb9bdb7466f71c0e4bc6d5a419a2c8b5138b0f08af815f75265d2c9554",
+  "sourceDigest": "5152269b94fd25cba506908659594aac2fe21d631a2193a7c84d10087ab221f9",
   "status": "candidate",
   "supportStatus": "manual_unverified",
   "unverifiedCapabilities": [
@@ -2072,5 +2072,5 @@
     "skill_resource_closure",
     "static_platform_projection"
   ],
-  "version": "1.1.68"
+  "version": "1.1.70"
 }

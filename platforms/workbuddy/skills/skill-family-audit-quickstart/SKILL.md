@@ -84,7 +84,7 @@ print(json.dumps(out, ensure_ascii=False))
 
 已有可定位的专业证明时，执行以下消费材料准备流程。`reader_result` 仅在实际取得原始 JSON 时完整传入；若无实际返回，则省略该字段，仍将真实宿主选择与证明位置交由原 consumer 处理。原 consumer 严格读取证明后按版本政策判断：可读高版身份按政策通过，低版本未通过并建议刷新，同版本缺少 `reader_result` 仍未通过。无可用证明时，沿用原缺证合同处理逻辑，不手填通过摘要。
 
-目标使用本次已确定的工作区根路径；仅当原请求明确指定当前工作区且未更改根目录时，才使用当前工作目录，禁止缩至 `packages/`。`provider_id` 从所选 `entry_ref` 对应的同一目录行中读取。消费文件仅包含真实宿主选择、证明位置及实际取得的 `reader_result` 原始 JSON，不得补造 `status`、`version_relation`、`reader_status`、`baseline` 或通过摘要。专业准备须在同一个 Task 冻结前完成；已取得的 producer、reader 原始返回与消费材料均需先行保存，不因缺失 reader 而伪造返回。
+目标使用本次已确定的工作区根路径；仅当原请求明确指定当前工作区且未更改根目录时，才使用当前工作目录，禁止缩至 `packages`。`provider_id` 从所选 `entry_ref` 对应的同一目录行中读取。消费文件仅包含真实宿主选择、证明位置及实际取得的 `reader_result` 原始 JSON，不得补造 `status`、`version_relation`、`reader_status`、`baseline` 或通过摘要。专业准备须在同一个 Task 冻结前完成；已取得的 producer、reader 原始返回与消费材料均需先行保存，不因缺失 reader 而伪造返回。
 
 下方命令为单项消费示例；选择多项时，按同一现有 `items` 合同收齐所有已选项，不压缩为一项，亦不另建 Task。命令沿用本次完整请求与 `METHOD_ARGS_JSON` 中已确定的方法参数。`economy` 模式仅执行一次 `run`，返回 `human_summary` 与 `execution_status`；`targeted` 模式仅准备证据与专业消费文件，随后读取符合性技能的 `refs/host-semantic-review-consumption.md`，继续同一 Task 的预检、实际审阅、消费、校验和报告。`full` 同样先准备证据与专业消费文件并读取该参考文档，但按 `early`、`late`、`final` 分阶段绑定：首个真实阶段内联一次 `audit_input`，后续阶段回读原文件并核对摘要，`final` 只组合原 `stage_results`。不得把 `quickstart_route.run` 的单次调用当成整次完整档。`full` / `targeted` 的输出文件存入用户指定或明确允许的目标外持久运行目录，不得改放临时目录。
 
@@ -157,7 +157,7 @@ print(json.dumps(out, ensure_ascii=False))
 
 对明确目标的完整规范检查，不再询问方法、档位、证据 JSON、临时目录或规范包。专业选择已有明确答案时直接承接；仍未回答或 `can_start_audit` 为 false 时不得开始，也不得调用 `identified_scope_statement`。允许开始后，用 `identified_scope_statement` 说明已识别目标和检查范围，再沿所选专业入口准备材料。专业选择属于业务授权，不是内部参数问答。
 
-原请求明确指当前工作区且未改根时，绑定实际当前工作区根，不缩到 `packages/`。没有绝对路径且无法从已明确的工作区事实确定目标时，只征求项目名称和路径。不要把 `generated` 平台投影或当前产品根当作并列产品，也不要推荐把工作区缩成 `packages/` 子目录来修好身份。仅当 `.release-skill/project.yaml` 声明了两个以上发布单元时，才把这些声明单元交给 `human_entry_decision`。工作区含多个声明产品时，即使请求已给工作区路径，也要问选哪个产品；不要默认取第一个。已有信息能消除歧义时不要再问。
+原请求明确指当前工作区且未改根时，绑定实际当前工作区根，不缩到 `packages`。没有绝对路径且无法从已明确的工作区事实确定目标时，只征求项目名称和路径。不要把 `generated` 平台投影或当前产品根当作并列产品，也不要推荐把工作区缩成 `packages` 子目录来修好身份。仅当 `.release-skill/project.yaml` 声明了两个以上发布单元时，才把这些声明单元交给 `human_entry_decision`。工作区含多个声明产品时，即使请求已给工作区路径，也要问选哪个产品；不要默认取第一个。已有信息能消除歧义时不要再问。
 
 问用户时只展示问题与选项。选项说明会检查什么、不会检查什么。只有写清推荐依据时才把该项放第一项、把 `recommend` 设为 true，并在 `label` 标注「推荐」；依据写入选项的 `difference`。没有依据时所有选项 `recommended` 为 false，不要仅因工作区名、目录顺序或宿主偏好而推荐。不要默认推荐产品子目录。内部方法编号、路由决定、Task、诊断枚举和档位名称不要出现在问答主体。普通检查请求不要再问检查程度，入口已锁定为普通预筛。发现新的实质歧义可以再问。
 

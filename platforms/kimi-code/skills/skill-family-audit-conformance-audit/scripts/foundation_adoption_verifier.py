@@ -20,9 +20,14 @@
 """
 from __future__ import annotations
 
+import atexit
+import base64
+import hashlib
 import json
 import re
+import select
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -169,7 +174,7 @@ def _strict_read_json(
     return value
 
 
-def _validate_profile_spi_authority(platform_root: Path, root: Path) -> None:
+def _validate_profile_spi_authority(platform_root: Path, root: Path) -> dict[str, tuple[int, int]]:
     manifest = _strict_read_json(platform_root, PLATFORM_MANIFEST_RELATIVE)
     foundation_projection = manifest.get("foundationProjection")
     profile_spi = (
@@ -192,7 +197,7 @@ def _validate_profile_spi_authority(platform_root: Path, root: Path) -> None:
             "FOUNDATION_PROFILE_SPI_AUTHORITY_INVALID",
             "platform-manifest 未精确绑定 Profile SPI 路径",
         )
-    _validate_foundation_bundle_authority(
+    bundle_expected = _validate_foundation_bundle_authority(
         platform_root, foundation_projection, files
     )
     projection_digest = profile_spi.get("projectionSha256")
@@ -287,6 +292,17 @@ def _validate_profile_spi_authority(platform_root: Path, root: Path) -> None:
             "Profile SPI 闭包清单摘要漂移",
         )
     _validate_closure_package_identity(platform_root, packages, expected)
+    snapshot: dict[str, tuple[int, int]] = {}
+    tracked_paths = [
+        platform_root / PLATFORM_MANIFEST_RELATIVE,
+        platform_root / PROFILE_SPI_PROJECTION_PATH,
+        platform_root / FOUNDATION_PROJECTION_PATH,
+        *(root / relative for relative in expected),
+        *(platform_root / FOUNDATION_BUNDLE_ROOT / relative for relative in bundle_expected),
+    ]
+    for tracked in tracked_paths:
+        snapshot[str(tracked.resolve())] = foundation_bridge._bundle_snapshot_note(tracked)
+    return snapshot
 
 
 def _foundation_package_records_well_formed(packages: object) -> bool:
@@ -349,7 +365,7 @@ def _validate_foundation_bundle_authority(
     platform_root: Path,
     foundation_projection: dict[str, Any],
     manifest_files: list[Any],
-) -> None:
+) -> dict[str, str]:
     """Bind the manifest's Foundation identity to the real managed Bundle."""
     if not all(isinstance(item, str) for item in manifest_files):
         raise VerificationError(
@@ -446,6 +462,392 @@ def _validate_foundation_bundle_authority(
             "FOUNDATION_PROFILE_SPI_AUTHORITY_INVALID",
             "Foundation Bundle payload 摘要漂移",
         )
+    return expected
+
+
+_SPI_AUTHORITY_CACHE: dict[tuple[str, str], tuple[dict[str, tuple[int, int]], str]] = {}
+_CLOSURE_WORKER: dict | None = None
+_CLOSURE_WORKER_LOCK = threading.Lock()
+_CLOSURE_WORKER_STARTUP_TIMEOUT = 120.0
+_CLOSURE_WORKER_REQUEST_TIMEOUT = 120.0
+
+_CLOSURE_WORKER_SOURCE = r"""
+import { pathToFileURL } from "node:url";
+
+const entryUri = process.argv[1];
+let entryModPromise = null;
+let harnessModPromise = null;
+let contractsModPromise = null;
+
+const getEntryMod = () => (entryModPromise ??= import(entryUri));
+const getHarnessMod = () => (harnessModPromise ??= import("skill-family-harness-node"));
+const getContractsMod = () => (contractsModPromise ??= import("skill-family-contracts"));
+
+function stdoutLine(text) {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(text, (err) => (err ? reject(err) : resolve()));
+  });
+}
+
+async function handle(req) {
+  const { op, argv = [], payload = null } = req;
+  if (op === "verify_project_profile") {
+    const { verifyProjectProfile } = await getEntryMod();
+    return await verifyProjectProfile({ projectRoot: argv[0], profileRelPath: argv[1] });
+  }
+  if (op === "verify_profile") {
+    const { verifyProfile } = await getEntryMod();
+    return await verifyProfile({ profileRoot: argv[0], descriptorRelPath: argv[1] });
+  }
+  if (op === "estimate_tokens") {
+    const { estimateTokens } = await getHarnessMod();
+    return estimateTokens(payload);
+  }
+  if (op === "contracts_authority") {
+    const { loadRegistry, MANDATORY_RULES, CHECK_TYPES, CONTRACTS_VERSION } = await getContractsMod();
+    const registry = loadRegistry();
+    return {
+      contractsVersion: CONTRACTS_VERSION,
+      schemas: registry.schemas.map((entry) => ({
+        object: entry.object,
+        $id: entry.$id,
+        file: entry.file,
+      })),
+      protocols: registry.protocols,
+      mandatoryRuleIds: MANDATORY_RULES.map((rule) => rule.ruleId),
+      checkTypes: CHECK_TYPES,
+    };
+  }
+  if (op === "check_contracts_operation") {
+    const { checkOperation } = await getContractsMod();
+    return checkOperation(argv[0], JSON.parse(payload));
+  }
+  if (op === "describe_audit_surface") {
+    const { describeAuditSurface, digestAuditSurface } = await getContractsMod();
+    const surface = describeAuditSurface();
+    return {
+      kind: surface.kind,
+      schemaVersion: surface.schemaVersion,
+      contractsVersion: surface.contractsVersion,
+      auditSurfaceVersion: surface.auditSurfaceVersion,
+      contractObjects: surface.contractObjects,
+      mandatoryRuleIds: surface.mandatoryRuleIds,
+      checkTypes: surface.checkTypes,
+      surfaceDigest: digestAuditSurface(surface),
+    };
+  }
+  if (op === "describe_baseline_pin") {
+    const { describeBaselinePin } = await getContractsMod();
+    const frozenAt = argv[0];
+    const note = argv[1];
+    const supersedes = argv[2] === "__audit_none__" ? null : argv[2];
+    const provenance = argv[3] === "__audit_none__" ? undefined : argv[3];
+    return describeBaselinePin({ frozenAt, note, supersedes, provenance });
+  }
+  if (op === "verify_baseline_pin") {
+    const { verifyBaselinePin } = await getContractsMod();
+    return verifyBaselinePin(JSON.parse(payload));
+  }
+  if (op === "collect_unresolved_refs") {
+    const { collectUnresolvedRefs } = await getContractsMod();
+    return { unresolved: collectUnresolvedRefs(JSON.parse(payload)) };
+  }
+  if (op === "contracts_version") {
+    const { CONTRACTS_VERSION } = await getContractsMod();
+    return { version: CONTRACTS_VERSION };
+  }
+  throw new Error(`UNKNOWN_CLOSURE_OP:${op}`);
+}
+
+await stdoutLine(JSON.stringify({ ready: true }) + "\n");
+let buffer = Buffer.alloc(0);
+for await (const chunk of process.stdin) {
+  buffer = Buffer.concat([buffer, Buffer.from(chunk)]);
+  let nl;
+  while ((nl = buffer.indexOf(10)) !== -1) {
+    const frame = buffer.subarray(0, nl);
+    buffer = buffer.subarray(nl + 1);
+    try {
+      const req = JSON.parse(Buffer.from(frame.toString("utf8"), "base64").toString("utf8"));
+      const result = await handle(req);
+      await stdoutLine(JSON.stringify({ ok: true, result }) + "\n");
+    } catch (err) {
+      await stdoutLine(JSON.stringify({
+        ok: false,
+        error: err instanceof Error ? err.stack || err.message : String(err),
+      }) + "\n");
+    }
+  }
+}
+process.exit(0);
+"""
+
+
+def _snapshot_digest(snapshot: dict[str, tuple[int, int]]) -> str:
+    return hashlib.sha256(
+        json.dumps(sorted(snapshot.items()), separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _read_closure_worker_line(proc, timeout: float) -> bytes | None:
+    if timeout is not None:
+        ready, _, _ = select.select([proc.stdout], [], [], timeout)
+        if not ready:
+            raise TimeoutError(f"Profile SPI closure worker did not respond within {timeout:.0f}s")
+    return proc.stdout.readline()
+
+
+def _terminate_closure_proc(proc) -> None:
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def _close_closure_pipes(proc) -> None:
+    for stream in ("stdin", "stdout", "stderr"):
+        try:
+            getattr(proc, stream).close()
+        except Exception:
+            pass
+
+
+def _shutdown_closure_worker() -> None:
+    global _CLOSURE_WORKER
+    try:
+        _CLOSURE_WORKER_LOCK.acquire(timeout=10)
+    except Exception:
+        return
+    try:
+        current = _CLOSURE_WORKER
+        _CLOSURE_WORKER = None
+        if current is not None:
+            _terminate_closure_proc(current["proc"])
+            _close_closure_pipes(current["proc"])
+    finally:
+        _CLOSURE_WORKER_LOCK.release()
+
+
+atexit.register(_shutdown_closure_worker)
+
+
+def _closure_signature(closure_root: Path) -> str:
+    resolved_root = str(closure_root.resolve())
+    for (plat_key, root_key), (snapshot, sig) in _SPI_AUTHORITY_CACHE.items():
+        if root_key == resolved_root and foundation_bridge._bundle_snapshot_matches(snapshot):
+            return f"{plat_key}:{sig}"
+    return f"uncached:{resolved_root}"
+
+
+def _run_closure_worker_op(
+    node_path: Path,
+    closure_root: Path,
+    entry: Path,
+    op: str,
+    argv: list[str],
+    payload: str | None = None,
+) -> dict[str, Any]:
+    global _CLOSURE_WORKER
+    resolved_closure = closure_root.resolve()
+    resolved_entry = entry.resolve()
+    closure_sig = _closure_signature(closure_root)
+    with _CLOSURE_WORKER_LOCK:
+        current = _CLOSURE_WORKER
+        if current is not None and (
+            current["node_path"] != node_path
+            or current["closure_root"] != resolved_closure
+            or current["entry"] != resolved_entry
+            or current["closure_sig"] != closure_sig
+            or current["proc"].poll() is not None
+        ):
+            _terminate_closure_proc(current["proc"])
+            _close_closure_pipes(current["proc"])
+            _CLOSURE_WORKER = None
+            current = None
+        if current is None:
+            proc = subprocess.Popen(
+                [
+                    str(node_path),
+                    "--input-type=module",
+                    "-e",
+                    _CLOSURE_WORKER_SOURCE,
+                    resolved_entry.as_uri(),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(resolved_closure),
+            )
+            try:
+                ready_line = _read_closure_worker_line(proc, _CLOSURE_WORKER_STARTUP_TIMEOUT)
+            except TimeoutError as exc:
+                _terminate_closure_proc(proc)
+                _close_closure_pipes(proc)
+                raise VerificationError(
+                    "FOUNDATION_PROFILE_SPI_FAILED", f"闭包 Node worker 启动超时: {exc}"
+                ) from exc
+            if not ready_line:
+                _terminate_closure_proc(proc)
+                detail = ""
+                try:
+                    detail = (proc.stderr.read() or b"").decode("utf-8", errors="replace")
+                except Exception:
+                    pass
+                _close_closure_pipes(proc)
+                raise VerificationError(
+                    "FOUNDATION_PROFILE_SPI_FAILED",
+                    detail.strip() or "闭包 Node worker 启动失败",
+                )
+            try:
+                ready = json.loads(ready_line.decode("utf-8", errors="strict")).get("ready")
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                ready = None
+            if ready is not True:
+                _terminate_closure_proc(proc)
+                _close_closure_pipes(proc)
+                raise VerificationError(
+                    "FOUNDATION_PROFILE_SPI_FAILED", "闭包 Node worker 握手无效"
+                )
+            current = {
+                "node_path": node_path,
+                "closure_root": resolved_closure,
+                "entry": resolved_entry,
+                "closure_sig": closure_sig,
+                "proc": proc,
+            }
+            _CLOSURE_WORKER = current
+
+        proc = current["proc"]
+        req_bytes = json.dumps(
+            {"op": op, "argv": argv, "payload": payload}, ensure_ascii=False
+        ).encode("utf-8")
+        frame = base64.b64encode(req_bytes).decode("ascii") + "\n"
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(frame.encode("ascii"))
+            proc.stdin.flush()
+            response_line = _read_closure_worker_line(proc, _CLOSURE_WORKER_REQUEST_TIMEOUT)
+        except (BrokenPipeError, OSError, TimeoutError) as exc:
+            _terminate_closure_proc(proc)
+            _close_closure_pipes(proc)
+            _CLOSURE_WORKER = None
+            raise VerificationError(
+                "FOUNDATION_PROFILE_SPI_FAILED", f"闭包 Node 调用失败: {exc}"
+            ) from exc
+        if not response_line:
+            _terminate_closure_proc(proc)
+            detail = ""
+            try:
+                detail = (proc.stderr.read() or b"").decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            _close_closure_pipes(proc)
+            _CLOSURE_WORKER = None
+            raise VerificationError(
+                "FOUNDATION_PROFILE_SPI_FAILED",
+                f"闭包 Node 进程异常退出: {detail.strip()[:512]}",
+            )
+        try:
+            response = json.loads(response_line.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            _terminate_closure_proc(proc)
+            _close_closure_pipes(proc)
+            _CLOSURE_WORKER = None
+            raise VerificationError(
+                "FOUNDATION_PROFILE_SPI_FAILED", f"闭包输出不是合法 JSON: {exc}"
+            ) from exc
+        if not isinstance(response, dict) or response.get("ok") is not True:
+            detail = str(response.get("error") if isinstance(response, dict) else response)
+            raise VerificationError(
+                "FOUNDATION_PROFILE_SPI_FAILED",
+                f"闭包 Node 调用失败: {detail[:512]}",
+            )
+        value = response.get("result")
+        if not isinstance(value, dict):
+            raise VerificationError(
+                "FOUNDATION_PROFILE_SPI_FAILED", "闭包返回非对象结果"
+            )
+        return value
+
+
+_CLOSURE_SCRIPT_OPS: dict[str, str] = {
+    (
+        "const { verifyProfile } = await import(process.argv[1]); "
+        "const r = await verifyProfile({profileRoot: process.argv[2], "
+        "descriptorRelPath: process.argv[3]}); "
+        "process.stdout.write(JSON.stringify(r));"
+    ): "verify_profile",
+    (
+        "import { estimateTokens } from 'skill-family-harness-node'; "
+        "process.stdin.setEncoding('utf8'); "
+        "let raw = ''; for await (const chunk of process.stdin) raw += chunk; "
+        "process.stdout.write(JSON.stringify(estimateTokens(raw)));"
+    ): "estimate_tokens",
+    (
+        "import { loadRegistry, MANDATORY_RULES, CHECK_TYPES, CONTRACTS_VERSION } "
+        "from 'skill-family-contracts'; "
+        "const registry = loadRegistry(); "
+        "process.stdout.write(JSON.stringify({"
+        "contractsVersion: CONTRACTS_VERSION,"
+        "schemas: registry.schemas.map((entry) => "
+        "({object: entry.object, $id: entry.$id, file: entry.file})),"
+        "protocols: registry.protocols,"
+        "mandatoryRuleIds: MANDATORY_RULES.map((rule) => rule.ruleId),"
+        "checkTypes: CHECK_TYPES,"
+        "}));"
+    ): "contracts_authority",
+    (
+        "import { checkOperation } from 'skill-family-contracts'; "
+        "let raw = ''; for await (const chunk of process.stdin) raw += chunk; "
+        "const params = JSON.parse(raw); "
+        "process.stdout.write(JSON.stringify(checkOperation(process.argv[2], params)));"
+    ): "check_contracts_operation",
+    (
+        "import { describeAuditSurface, digestAuditSurface } from "
+        "'skill-family-contracts'; "
+        "const surface = describeAuditSurface(); "
+        "process.stdout.write(JSON.stringify({"
+        "kind: surface.kind,"
+        "schemaVersion: surface.schemaVersion,"
+        "contractsVersion: surface.contractsVersion,"
+        "auditSurfaceVersion: surface.auditSurfaceVersion,"
+        "contractObjects: surface.contractObjects,"
+        "mandatoryRuleIds: surface.mandatoryRuleIds,"
+        "checkTypes: surface.checkTypes,"
+        "surfaceDigest: digestAuditSurface(surface),"
+        "}));"
+    ): "describe_audit_surface",
+    (
+        "import { describeBaselinePin } from 'skill-family-contracts'; "
+        "const frozenAt = process.argv[2]; "
+        "const note = process.argv[3]; "
+        "const supersedes = process.argv[4] === '__audit_none__' "
+        "? null : process.argv[4]; "
+        "const provenance = process.argv[5] === '__audit_none__' "
+        "? undefined : process.argv[5]; "
+        "process.stdout.write(JSON.stringify("
+        "describeBaselinePin({frozenAt, note, supersedes, provenance})));"
+    ): "describe_baseline_pin",
+    (
+        "import { verifyBaselinePin } from 'skill-family-contracts'; "
+        "let raw = ''; for await (const chunk of process.stdin) raw += chunk; "
+        "process.stdout.write(JSON.stringify(verifyBaselinePin(JSON.parse(raw))));"
+    ): "verify_baseline_pin",
+    (
+        "import { collectUnresolvedRefs } from 'skill-family-contracts'; "
+        "process.stdin.setEncoding('utf8'); "
+        "let raw = ''; for await (const chunk of process.stdin) raw += chunk; "
+        "process.stdout.write(JSON.stringify({unresolved: "
+        "collectUnresolvedRefs(JSON.parse(raw))}));"
+    ): "collect_unresolved_refs",
+    (
+        "import { CONTRACTS_VERSION } from 'skill-family-contracts'; "
+        "process.stdout.write(JSON.stringify({version: CONTRACTS_VERSION}));"
+    ): "contracts_version",
+}
 
 
 def resolve_profile_spi_entry(
@@ -476,7 +878,12 @@ def resolve_profile_spi_entry(
             f"Profile SPI 入口缺失或为符号链接: {entry}",
         )
     _reject_symlink(entry, "FOUNDATION_PROFILE_SPI_PATH_SYMLINK")
-    _validate_profile_spi_authority(platform_root, root)
+    cache_key = (str(platform_root.resolve()), str(root.resolve()))
+    cached = _SPI_AUTHORITY_CACHE.get(cache_key)
+    if cached is not None and foundation_bridge._bundle_snapshot_matches(cached[0]):
+        return root, entry
+    snapshot = _validate_profile_spi_authority(platform_root, root)
+    _SPI_AUTHORITY_CACHE[cache_key] = (snapshot, _snapshot_digest(snapshot))
     return root, entry
 
 
@@ -509,60 +916,19 @@ def verify_project_profile(
             "code": "FOUNDATION_NODE_UNAVAILABLE",
             "blockers": [str(exc)],
         }
-    script = (
-        "const { verifyProjectProfile } = await import(process.argv[1]); "
-        "const r = await verifyProjectProfile({projectRoot: process.argv[2], "
-        "profileRelPath: process.argv[3]}); "
-        "process.stdout.write(JSON.stringify(r));"
-    )
     try:
-        completed = subprocess.run(
-            [
-                str(node_path),
-                "--input-type=module",
-                "-e",
-                script,
-                entry.as_uri(),
-                str(project_root),
-                profile_rel_path,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=SPI_INVOCATION_TIMEOUT_SECONDS,
-            cwd=str(closure_root),
-            check=False,
+        result = _run_closure_worker_op(
+            node_path,
+            closure_root,
+            entry,
+            "verify_project_profile",
+            [str(project_root), profile_rel_path],
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except VerificationError as exc:
         return {
             "foundation_profile_complete": False,
-            "code": "FOUNDATION_PROFILE_SPI_FAILED",
-            "blockers": [f"Profile SPI Node 调用失败: {exc}"],
-        }
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout).strip()
-        return {
-            "foundation_profile_complete": False,
-            "code": "FOUNDATION_PROFILE_SPI_FAILED",
-            "blockers": [
-                f"Profile SPI Node 进程退出码 {completed.returncode}: {detail[:512]}"
-            ],
-        }
-    try:
-        result = json.loads(completed.stdout)
-    except json.JSONDecodeError:
-        return {
-            "foundation_profile_complete": False,
-            "code": "FOUNDATION_PROFILE_SPI_FAILED",
-            "blockers": [
-                "Profile SPI 输出不是合法 JSON: "
-                + completed.stdout[:256]
-            ],
-        }
-    if not isinstance(result, dict):
-        return {
-            "foundation_profile_complete": False,
-            "code": "FOUNDATION_PROFILE_SPI_FAILED",
-            "blockers": ["Profile SPI 返回非对象结果"],
+            "code": exc.code,
+            "blockers": [str(exc)],
         }
     result["foundation_profile_complete"] = result.get("code") == "SPE0000"
     result["node_version"] = node_version
@@ -608,6 +974,14 @@ def _invoke_closure_entry(
         raise VerificationError(
             "FOUNDATION_NODE_UNAVAILABLE", str(exc)
         ) from exc
+    op = _CLOSURE_SCRIPT_OPS.get(script)
+    if op is not None:
+        value = _run_closure_worker_op(
+            node_path, closure_root, entry, op, argv, payload=payload
+        )
+        value["node_version"] = node_version
+        value["closure_root"] = str(closure_root)
+        return value
     try:
         completed = subprocess.run(
             [

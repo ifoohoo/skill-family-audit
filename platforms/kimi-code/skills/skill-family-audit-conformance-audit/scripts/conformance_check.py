@@ -827,6 +827,194 @@ def _read_professional_proof_document(proof_root: str, proof_path: str) -> dict:
     return document
 
 
+_PROOF_WORKER: dict | None = None
+_PROOF_WORKER_LOCK = threading.Lock()
+_PROOF_WORKER_SOURCE = r"""
+const { pathToFileURL } = await import("node:url");
+const scriptPath = process.argv[2];
+const mod = await import(pathToFileURL(scriptPath).href);
+if (typeof mod.consumeProfessionalProof !== "function") {
+  process.stdout.write(JSON.stringify({ unsupported: true }) + "\n");
+  process.exit(3);
+}
+function stdoutLine(text) {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(text, (err) => (err ? reject(err) : resolve()));
+  });
+}
+await stdoutLine(JSON.stringify({ ready: true }) + "\n");
+let buffer = Buffer.alloc(0);
+for await (const chunk of process.stdin) {
+  buffer = Buffer.concat([buffer, Buffer.from(chunk)]);
+  let nl;
+  while ((nl = buffer.indexOf(10)) !== -1) {
+    const frame = buffer.subarray(0, nl);
+    buffer = buffer.subarray(nl + 1);
+    try {
+      const doc = JSON.parse(Buffer.from(frame.toString("utf8"), "base64").toString("utf8"));
+      const out = mod.consumeProfessionalProof(doc);
+      await stdoutLine(JSON.stringify({ code: 0, out }) + "\n");
+    } catch (err) {
+      await stdoutLine(JSON.stringify({
+        code: 2,
+        err: err instanceof Error ? err.message : String(err),
+      }) + "\n");
+    }
+  }
+}
+process.exit(0);
+"""
+
+
+def _shutdown_proof_worker() -> None:
+    global _PROOF_WORKER
+    try:
+        _PROOF_WORKER_LOCK.acquire(timeout=10)
+    except Exception:
+        return
+    try:
+        current = _PROOF_WORKER
+        _PROOF_WORKER = None
+        if current is not None:
+            _terminate_worker_proc(current["proc"])
+            for stream in ("stdin", "stdout", "stderr"):
+                try:
+                    getattr(current["proc"], stream).close()
+                except Exception:
+                    pass
+    finally:
+        _PROOF_WORKER_LOCK.release()
+
+
+atexit.register(_shutdown_proof_worker)
+
+
+def _run_professional_proof(node: Path, script_path: Path, adapter_input: dict) -> dict:
+    global _PROOF_WORKER
+    resolved_script = script_path.resolve()
+    try:
+        st = resolved_script.stat()
+        script_sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        script_sig = (-1, -1)
+
+    with _PROOF_WORKER_LOCK:
+        current = _PROOF_WORKER
+        if current is not None and (
+            current["node_path"] != node
+            or current["script_path"] != resolved_script
+            or current["script_sig"] != script_sig
+            or current["proc"].poll() is not None
+        ):
+            _terminate_worker_proc(current["proc"])
+            for stream in ("stdin", "stdout", "stderr"):
+                try:
+                    getattr(current["proc"], stream).close()
+                except Exception:
+                    pass
+            _PROOF_WORKER = None
+            current = None
+        if current is None:
+            proc = subprocess.Popen(
+                [
+                    str(node),
+                    "--input-type=module",
+                    "-e",
+                    _PROOF_WORKER_SOURCE,
+                    str(node),
+                    str(resolved_script),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                ready_line = _read_worker_line(proc, _FOUNDATION_WORKER_STARTUP_TIMEOUT)
+            except TimeoutError:
+                _terminate_worker_proc(proc)
+                ready_line = b""
+            parsed_ready = None
+            if ready_line:
+                try:
+                    parsed_ready = json.loads(ready_line.decode("utf-8", errors="strict"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    parsed_ready = None
+            if isinstance(parsed_ready, dict) and parsed_ready.get("unsupported") is True:
+                _terminate_worker_proc(proc)
+                for stream in ("stdin", "stdout", "stderr"):
+                    try:
+                        getattr(proc, stream).close()
+                    except Exception:
+                        pass
+                current = None
+            elif isinstance(parsed_ready, dict) and parsed_ready.get("ready") is True:
+                current = {
+                    "node_path": node,
+                    "script_path": resolved_script,
+                    "script_sig": script_sig,
+                    "proc": proc,
+                }
+                _PROOF_WORKER = current
+            else:
+                _terminate_worker_proc(proc)
+                detail = _drain_worker_stderr(proc)
+                for stream in ("stdin", "stdout", "stderr"):
+                    try:
+                        getattr(proc, stream).close()
+                    except Exception:
+                        pass
+                if detail.strip():
+                    raise RuntimeError("PROFESSIONAL_PROOF_FAILED:" + detail.strip())
+                current = None
+
+        if current is not None:
+            proc = current["proc"]
+            frame = (
+                base64.b64encode(
+                    json.dumps(adapter_input, ensure_ascii=False).encode("utf-8")
+                ).decode("ascii")
+                + "\n"
+            )
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(frame.encode("ascii"))
+                proc.stdin.flush()
+                response_line = _read_worker_line(proc, _FOUNDATION_WORKER_REQUEST_TIMEOUT)
+            except (BrokenPipeError, OSError, TimeoutError) as exc:
+                _terminate_worker_proc(proc)
+                _PROOF_WORKER = None
+                raise RuntimeError(f"PROFESSIONAL_PROOF_FAILED:{exc}") from exc
+            if not response_line:
+                _terminate_worker_proc(proc)
+                detail = _drain_worker_stderr(proc)
+                _PROOF_WORKER = None
+                raise RuntimeError("PROFESSIONAL_PROOF_FAILED:" + (detail.strip() or "worker exited"))
+            response = json.loads(response_line.decode("utf-8", errors="strict"))
+            if response.get("code") != 0:
+                raise RuntimeError("PROFESSIONAL_PROOF_FAILED:" + str(response.get("err") or response.get("code")))
+            document = response.get("out")
+            if not isinstance(document, dict) or "command" in document:
+                raise RuntimeError("PROFESSIONAL_PROOF_OUTPUT_INVALID")
+            return document
+
+    completed = subprocess.run(
+        [str(node), str(script_path)],
+        input=json.dumps(adapter_input, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            "PROFESSIONAL_PROOF_FAILED:"
+            + (completed.stderr.strip() or completed.stdout.strip() or str(completed.returncode))
+        )
+    document = json.loads(completed.stdout)
+    if not isinstance(document, dict) or "command" in document:
+        raise RuntimeError("PROFESSIONAL_PROOF_OUTPUT_INVALID")
+    return document
+
+
 def consume_professional_proof(payload: dict) -> dict:
     """Derive identity from a locatable proof and apply version policy.
 
@@ -970,21 +1158,7 @@ def consume_professional_proof(payload: dict) -> dict:
             "entry_ref": _professional_entry_ref(row, action),
         }
         node, _ = foundation_node_runtime()
-        completed = subprocess.run(
-            [str(node), str(professional_proof_script())],
-            input=json.dumps(adapter_input, ensure_ascii=False),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if completed.returncode != 0:
-            raise RuntimeError(
-                "PROFESSIONAL_PROOF_FAILED:"
-                + (completed.stderr.strip() or completed.stdout.strip() or str(completed.returncode))
-            )
-        document = json.loads(completed.stdout)
-        if not isinstance(document, dict) or "command" in document:
-            raise RuntimeError("PROFESSIONAL_PROOF_OUTPUT_INVALID")
+        document = _run_professional_proof(node, professional_proof_script(), adapter_input)
         if document.get("version_relation") == "same":
             conclusions_align = (
                 isinstance(proof_document, dict)
@@ -1164,6 +1338,7 @@ def _ensure_foundation_worker(node_path: Path, cli: Path) -> dict:
 def _shutdown_foundation_worker() -> None:
     """atexit：终止常驻 worker，关闭管道。"""
     global _FOUNDATION_WORKER
+    _shutdown_proof_worker()
     try:
         _FOUNDATION_WORKER_LOCK.acquire(timeout=10)
     except Exception:

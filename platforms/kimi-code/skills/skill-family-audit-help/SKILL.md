@@ -108,7 +108,7 @@ Audit 不执行、不观察、不恢复、不续接，也不调度受检技能�
 
 如果出现问题：
 
-1. 确认 `spec/` 目录存在且 `authority-index.json` 可解析
+1. 确认 `spec` 目录存在且 `authority-index.json` 可解析
 2. 确认 Python 3.11+ 可用
 3. 运行 `skill-family-audit:setup` 检查环境摘要
 4. 运行确定性构建的 `--check`，确认候选包没有手改、缺失或陈旧文件
